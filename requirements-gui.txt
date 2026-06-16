@@ -1,0 +1,15 @@
+# Street View Hyperlapse — GUI (PyQt6) dependencies
+# Tested on Python 3.11. Install in a SEPARATE environment from the renderer
+# (the GUI shells out to the rendering env; see app/config.py).
+#
+#   conda create -n hyperlapse-gui python=3.11
+#   conda activate hyperlapse-gui
+#   pip install -r requirements-gui.txt
+
+PyQt6==6.10.1
+requests==2.32.5        # static OpenStreetMap track preview (default)
+Pillow==12.1.0
+
+# Optional: interactive Leaflet map preview (enable with SV_GUI_WEBMAP=1).
+# Off by default because its Chromium GPU process segfaults on some setups.
+# PyQt6-WebEngine==6.10.0

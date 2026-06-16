@@ -1,0 +1,16 @@
+# Create the environment with:
+#   conda env create -f environment.yml
+#   conda activate streetview-hyperlapse
+#
+# This installs ffmpeg + Python via conda-forge and the Python packages via pip.
+# For NVIDIA GPU acceleration, after creating the env install the CUDA build of
+# torch that matches your driver (see requirements.txt / pytorch.org).
+name: streetview-hyperlapse
+channels:
+  - conda-forge
+dependencies:
+  - python=3.9
+  - ffmpeg
+  - pip
+  - pip:
+      - -r requirements.txt

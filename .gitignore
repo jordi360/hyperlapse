@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+.venv/
+env/
+
+# Project working data (large / regenerable)
+cache/
+work/
+*_frames/
+
+# Rendered videos (keep docs/images/demo.gif, which is tracked)
+*.mp4
+*.mov
+*.mkv
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+.ipynb_checkpoints/

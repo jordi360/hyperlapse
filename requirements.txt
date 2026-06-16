@@ -1,0 +1,24 @@
+# Street View Hyperlapse — Python dependencies
+# Developed and tested on Python 3.9.
+#
+# SYSTEM DEPENDENCY (not installable via pip):
+#   ffmpeg must be available on PATH. Install with one of:
+#     conda install -c conda-forge ffmpeg
+#     sudo apt install ffmpeg        # Debian/Ubuntu
+#     brew install ffmpeg           # macOS
+
+# --- core ---
+streetlevel==0.12.10      # Street View metadata + panorama/tile download
+pyequilib==0.5.8          # equirectangular -> perspective projection (imported as `equilib`)
+numpy==2.0.2
+Pillow==11.3.0
+pyproj==3.6.1             # geodesic distance / bearing for route resampling
+aiohttp==3.13.5           # async panorama fetching
+
+# --- perspective backend / optional GPU acceleration ---
+# equilib runs on PyTorch. The line below installs the default build for your
+# platform (CPU on most). For NVIDIA GPU acceleration (recommended for long
+# routes) install the CUDA wheel that matches your driver instead, e.g.:
+#   pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+# See https://pytorch.org/get-started/locally/
+torch==2.8.0
