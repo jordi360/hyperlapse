@@ -18,6 +18,7 @@ import argparse
 import sys
 
 from svvideo.pipeline import Config, run
+from svvideo import poi as poimod
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -63,6 +64,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="compass heading for --heading-mode fixed")
     g.add_argument("--smooth", type=int, default=5, help="heading smoothing window (drive mode)")
     g.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    g.add_argument("--pois", default=None,
+                   help="path to a JSON file of points of interest (camera eases to look "
+                        "at each while passing it)")
 
     g = p.add_argument_group("map overlay (OpenStreetMap)")
     g.add_argument("--show-map", action="store_true",
@@ -102,6 +106,7 @@ def main(argv=None):
         width=args.width, height=args.height, fov_x=args.fov, pitch_deg=args.pitch,
         heading_mode=args.heading_mode, fixed_heading=args.fixed_heading,
         smooth_window=args.smooth, device=args.device,
+        pois=poimod.load_pois(args.pois) if args.pois else [],
         show_map=args.show_map, map_position=args.map_position, map_align=args.map_align,
         map_width=args.map_width, map_height=args.map_height, map_zoom=args.map_zoom,
         map_margin=args.map_margin, map_opacity=args.map_opacity,

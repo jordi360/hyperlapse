@@ -5,21 +5,16 @@ from __future__ import annotations
 import os
 import sys
 
-from PyQt6.QtCore import Qt
+# IMPORTANT (matches the proven cv_app setup): import the modules that pull in
+# QtWebEngineWidgets *before* QApplication is created. We do NOT set
+# AA_ShareOpenGLContexts — forcing a shared GL context is what crashed QtWebEngine
+# on the NVIDIA/conda stack here; omitting it (as cv_app does) is stable.
 from PyQt6.QtWidgets import QApplication
-
-# The interactive Leaflet map uses QtWebEngine (Chromium), which segfaults on
-# some GPU/driver setups. It is opt-in (SV_GUI_WEBMAP=1); only then do we set up
-# the GL context sharing it requires and harden its Chromium process.
-if os.environ.get("SV_GUI_WEBMAP", "0") == "1":
-    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu --no-sandbox")
-    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
-
 from PyQt6.QtGui import QIcon
 
 from . import config
 from .splash import SplashScreen
-from .main_window import MainWindow
+from .main_window import MainWindow  # imports QtWebEngineWidgets at module load
 
 
 def main():

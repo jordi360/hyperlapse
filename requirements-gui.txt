@@ -7,9 +7,10 @@
 #   pip install -r requirements-gui.txt
 
 PyQt6==6.10.1
-requests==2.32.5        # static OpenStreetMap track preview (default)
+PyQt6-WebEngine==6.10.0   # interactive Leaflet map (POI editing) + three.js pano viewer
+requests==2.32.5
 Pillow==12.1.0
 
-# Optional: interactive Leaflet map preview (enable with SV_GUI_WEBMAP=1).
-# Off by default because its Chromium GPU process segfaults on some setups.
-# PyQt6-WebEngine==6.10.0
+# Note: QtWebEngine must be importable BEFORE QApplication is created (app/main.py
+# does this) and we do NOT set AA_ShareOpenGLContexts — that combination is what
+# keeps it stable on NVIDIA/conda setups.

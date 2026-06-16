@@ -261,12 +261,11 @@ the renderer as a subprocess using the interpreter in
 `SV_AIS_PYTHON` environment variable), parsing its `--progress-json` output to
 drive the progress bar.
 
-**Map preview:** by default the route is shown as a **static** OpenStreetMap
-render (no extra dependencies, works everywhere). An optional **interactive**
-Leaflet map is available via QtWebEngine — enable it with `SV_GUI_WEBMAP=1`
-(it is off by default because QtWebEngine's GPU process segfaults at launch on
-some driver setups). When enabled, the GPU process is run with
-`--disable-gpu --no-sandbox` for stability.
+**Map & POIs:** the route is shown on an interactive Leaflet/OpenStreetMap view
+where you can place Points of Interest (see below). The 3D panorama preview uses
+three.js. Both run on QtWebEngine, set up the way the proven `cv_app` project
+does — QtWebEngine is imported before `QApplication` and we do **not** set
+`AA_ShareOpenGLContexts` (that combination is what kept crashing the GPU process).
 
 **Customising the splash / branding:** edit the values at the top of
 [`app/config.py`](app/config.py) — `APP_NAME`, `VERSION`, `AUTHOR`, `QUOTE`,
@@ -294,6 +293,7 @@ logo. These appear on the splash screen and the About dialog.
 | `--fixed-heading` | – | compass heading for `--heading-mode fixed` |
 | `--smooth` | 5 | heading smoothing window (drive mode) |
 | `--device` | cpu | `cpu` \| `cuda` (GPU strongly recommended) |
+| `--pois` | – | JSON file of points of interest (camera eases to look at each) |
 | `--show-map` | off | overlay an OpenStreetMap route panel with a position marker |
 | `--map-position` | bottom | `top` \| `bottom` |
 | `--map-align` | right | `left` \| `center` \| `right` |
@@ -335,16 +335,21 @@ svvideo/
   fetch.py       async panorama find/download + disk cache
   projection.py  equirect→perspective via equilib (the verified convention)
   mapview.py     OpenStreetMap overlay (tiles + track + position marker)
+  poi.py         points of interest: model, weight, heading/pitch blend
   video.py       ffmpeg frame→mp4 assembly
   pipeline.py    orchestration + config
 make_video.py    command-line interface
+poi_preview.py   downloads the pano closest to a POI (for the GUI pitch picker)
 app/             PyQt6 desktop GUI
   main.py        entry point (splash → main window)
-  main_window.py drag-drop, OSM preview, options, progress
+  main_window.py drag-drop, options, progress, POI wiring
+  poi_map.py     interactive Leaflet map + POI click/drag (QWebChannel)
+  poi_panel.py   POI list + editor
+  pano_viewer.py three.js equirectangular panorama viewer (pitch picker)
   runner.py      runs the pipeline subprocess, parses progress
   splash.py      splash screen
   config.py      branding + runtime config (EDIT THIS)
-  assets/        logo / icon
+  assets/        logo / icon, leaflet/, threejs/
 run_gui.sh       launch the GUI in the cv-apps env
 gpx-files/       example GPX routes
 docs/images/     figures used in this README
@@ -376,6 +381,52 @@ Deliberately left as a note: the current perspective approach already gives a go
 cinematic result for far less computation. Lighter‑weight approximations that
 need no 3D are already available: `--interpolate-fps` (optical‑flow tweening) or
 per‑pair crossfades.
+
+---
+
+## Points of interest (POIs)
+
+A POI is a place the camera should turn to look at as it drives past — a
+monument, a viewpoint, a building. Instead of facing straight ahead, the camera
+**eases its gaze toward the POI** while near it, then eases back to the road.
+
+How the look behaves:
+
+```
+weight
+  1            ┌──────────────┐          ← full look at the POI inside the circle
+              /                \
+  0  ___band_/   circle (full)  \_band___
+     approach        inside        leave
+     r+T ───────────► r ──────────► r+T
+```
+
+* Inside the **circle** (`radius_m`) the camera looks fully at the POI.
+* A **transition band** (`transition_m`, auto ≈ ½·radius) just outside the circle
+  eases the look in *before* arriving and out *after* leaving, so it is always
+  soft and anticipated — never a snap. The pan uses vector interpolation (no
+  wrap‑around jumps) and the whole motion is smoothed.
+* **Pitch** (`pitch_deg`, − up / + down) lets the camera look up at a tower or
+  down at something low; it eases in/out with the same weight.
+
+In the **desktop app**: click **“+ Add POI”** on the map, then click to drop a
+point (default radius) or click‑drag to set the radius. Edit radius / pitch /
+ease‑band / name in the **Points of interest** panel. **“Preview pano / set
+pitch…”** downloads the panorama on the route closest to the POI and opens a
+three.js viewer so you can pick the pitch by eye.
+
+On the **command line**, pass a JSON file:
+
+```bash
+python make_video.py "route.gpx" -o out.mp4 --pois pois.json
+```
+
+```json
+[
+  {"lat": 42.199, "lon": 2.191, "radius_m": 45, "pitch_deg": -10, "name": "church"},
+  {"lat": 42.543, "lon": 1.733, "radius_m": 80, "pitch_deg": 4, "transition_m": 40}
+]
+```
 
 ---
 

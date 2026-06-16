@@ -10,7 +10,7 @@ from typing import List, Optional
 
 from PIL import Image
 
-from . import gpx, route, fetch
+from . import gpx, route, fetch, poi as poimod
 from .projection import PerspectiveRenderer, smooth_headings
 
 
@@ -48,6 +48,9 @@ class Config:
     fixed_heading: Optional[float] = None  # used when heading_mode == "fixed"
     smooth_window: int = 5           # circular moving-average window for drive headings
     device: str = "cpu"              # cpu | cuda
+
+    # Points of interest: the camera eases to look at these while passing them.
+    pois: List = field(default_factory=list)  # list of poi.POI
 
     # Map overlay (OpenStreetMap)
     show_map: bool = False
@@ -247,7 +250,7 @@ def _render_segment(cfg, seg_pts, seg_out, renderer, map_panel, map_composite,
     if not panos:
         return None
 
-    headings = compute_headings(panos, cfg)
+    headings, pitches = compute_view_sequence(panos, cfg)
     frames_dir = os.path.splitext(seg_out)[0] + "_frames"
     os.makedirs(frames_dir, exist_ok=True)
     n = 0
@@ -255,7 +258,8 @@ def _render_segment(cfg, seg_pts, seg_out, renderer, map_panel, map_composite,
         equi = fetch.load_equirect(fp)
         if equi is None:
             continue
-        frame = Image.fromarray(renderer.render(equi, fp.pano.heading or 0.0, headings[i]))
+        frame = Image.fromarray(renderer.render(
+            equi, fp.pano.heading or 0.0, headings[i], extra_pitch_deg=pitches[i]))
         if map_panel is not None:
             panel = map_panel.render(fp.pano.lat, fp.pano.lon)
             frame = map_composite(frame, panel, position=cfg.map_position,
@@ -284,6 +288,52 @@ def _render_segment(cfg, seg_pts, seg_out, renderer, map_panel, map_composite,
             except OSError:
                 pass
     return seg_out, last_id, n
+
+
+def _poi_view(base_heading: float, lat: float, lon: float, cfg: Config):
+    """Blend the base heading/pitch toward the strongest nearby POI.
+
+    Returns (view_heading_deg, extra_pitch_deg) where extra_pitch is added on top
+    of the renderer's base pitch so the total eases from base to the POI pitch.
+    """
+    best_w, best, best_az = 0.0, None, 0.0
+    for p in cfg.pois:
+        az, d = route._seg_len(lat, lon, p.lat, p.lon)
+        w = poimod.weight(d, p)
+        if w > best_w:
+            best_w, best, best_az = w, p, az
+    if not best or best_w <= 0.0:
+        return base_heading, 0.0
+    heading = poimod.nlerp_heading(base_heading, best_az, best_w)
+    extra_pitch = best_w * (best.pitch_deg - cfg.pitch_deg)
+    return heading, extra_pitch
+
+
+def _smooth_series(values, window):
+    n = len(values)
+    if window <= 1 or n == 0:
+        return list(values)
+    half = window // 2
+    out = []
+    for i in range(n):
+        a, b = max(0, i - half), min(n, i + half + 1)
+        out.append(sum(values[a:b]) / (b - a))
+    return out
+
+
+def compute_view_sequence(panos, cfg: Config):
+    """Per-frame (heading, extra_pitch) for a batch, with POI look blended in and
+    the resulting motion softened so passes are cinematic rather than abrupt."""
+    base = compute_headings(panos, cfg)
+    pitches = [0.0] * len(panos)
+    if not cfg.pois:
+        return base, pitches
+    headings = list(base)
+    for i, fp in enumerate(panos):
+        headings[i], pitches[i] = _poi_view(base[i], fp.pano.lat, fp.pano.lon, cfg)
+    headings = smooth_headings(headings, cfg.smooth_window)
+    pitches = _smooth_series(pitches, cfg.smooth_window)
+    return headings, pitches
 
 
 def run(cfg: Config) -> str:

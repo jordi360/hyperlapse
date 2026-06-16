@@ -8,32 +8,27 @@ import math
 import os
 import sys
 
-from PyQt6.QtCore import Qt, QUrl
-from PyQt6.QtGui import QAction, QDesktopServices, QImage, QPixmap
-from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QWidget)
+import subprocess
+import tempfile
 
-# svvideo.gpx is stdlib-only, safe to import in the GUI environment.
+from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtGui import QAction, QDesktopServices
+from PyQt6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter, QVBoxLayout,
+    QWidget)
+
+# svvideo.gpx / svvideo.poi are dependency-light, safe to import in the GUI env.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from svvideo import gpx as gpxmod  # noqa: E402
+from svvideo import poi as poimod  # noqa: E402
 
 from . import config  # noqa: E402
 from .runner import PipelineRunner  # noqa: E402
-
-# Interactive Leaflet preview uses QtWebEngine (Chromium). On some GPU/driver
-# combinations its GPU process segfaults at launch, so it is OFF by default and
-# we use a static OpenStreetMap render instead. Opt in with SV_GUI_WEBMAP=1.
-_WEB_ENABLED = os.environ.get("SV_GUI_WEBMAP", "0") == "1"
-if _WEB_ENABLED:
-    try:
-        from PyQt6.QtWebEngineWidgets import QWebEngineView
-        _HAS_WEB = True
-    except Exception:
-        _HAS_WEB = False
-else:
-    _HAS_WEB = False
+from .poi_map import PoiMapView  # noqa: E402
+from .poi_panel import PoiPanel  # noqa: E402
+from .pano_viewer import PanoViewerDialog  # noqa: E402
 
 
 def _haversine_km(track):
@@ -46,32 +41,6 @@ def _haversine_km(track):
              + math.cos(math.radians(a1)) * math.cos(math.radians(a2)) * math.sin(dlon / 2) ** 2)
         total += 2 * R * math.asin(math.sqrt(s))
     return total
-
-
-def _leaflet_html(track):
-    step = max(1, len(track) // 1500)
-    pts = track[::step]
-    if pts[-1] != track[-1]:
-        pts.append(track[-1])
-    coords = json.dumps([[la, lo] for la, lo in pts])
-    start = json.dumps(list(track[0]))
-    end = json.dumps(list(track[-1]))
-    return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<style>html,body,#map{{height:100%;margin:0;background:#222}}</style></head>
-<body><div id="map"></div><script>
-var map=L.map('map');
-L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',
-  {{maxZoom:19, attribution:'© OpenStreetMap contributors'}}).addTo(map);
-var line=L.polyline({coords},{{color:'#dc1e1e',weight:4}}).addTo(map);
-L.circleMarker({start},{{radius:6,color:'#fff',fillColor:'#27ae60',fillOpacity:1}})
-  .addTo(map).bindTooltip('Start');
-L.circleMarker({end},{{radius:6,color:'#fff',fillColor:'#c0392b',fillOpacity:1}})
-  .addTo(map).bindTooltip('End');
-map.fitBounds(line.getBounds(),{{padding:[20,20]}});
-</script></body></html>"""
 
 
 class MainWindow(QMainWindow):
@@ -102,19 +71,10 @@ class MainWindow(QMainWindow):
             "padding:10px;border:2px dashed #88a;border-radius:8px;color:#88a;")
         left.addWidget(self.drop_hint)
 
-        self._web_ok = False
-        if _HAS_WEB:
-            try:
-                self.map_view = QWebEngineView()
-                self.map_view.setHtml("<body style='background:#222'></body>")
-                self._web_ok = True
-            except Exception:
-                self.map_view = None
-        if not self._web_ok:
-            self.map_view = QLabel("Drop a .gpx file to preview the route")
-            self.map_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.map_view.setStyleSheet("background:#222;color:#888;")
+        self.map_view = PoiMapView()
         self.map_view.setMinimumSize(520, 520)
+        self.map_view.poiCreated.connect(self._on_poi_created)
+        self.map_view.poiSelected.connect(self._on_poi_selected)
         left.addWidget(self.map_view, 1)
 
         self.info = QLabel("No route loaded.")
@@ -122,10 +82,16 @@ class MainWindow(QMainWindow):
         left.addWidget(self.info)
         root.addLayout(left, 3)
 
-        # Right: options + progress
+        # Right: settings + POI panel (split) and progress at the bottom
         right = QVBoxLayout()
-        right.addWidget(self._options_panel())
-        right.addStretch(1)
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(self._options_panel())
+        self.poi_panel = PoiPanel()
+        self.poi_panel.poisChanged.connect(self._on_pois_changed)
+        self.poi_panel.previewRequested.connect(self._on_preview_poi)
+        split.addWidget(self.poi_panel)
+        split.setSizes([460, 240])
+        right.addWidget(split, 1)
         right.addWidget(self._progress_panel())
         root.addLayout(right, 2)
 
@@ -293,28 +259,60 @@ class MainWindow(QMainWindow):
         self.drop_hint.setText(f"✓ {os.path.basename(path)} loaded")
         base = os.path.splitext(os.path.basename(path))[0]
         self.out_edit.setText(os.path.join(os.path.expanduser("~"), f"{base}_hyperlapse.mp4"))
-        if self._web_ok:
-            self.map_view.setHtml(_leaflet_html(track))
-        else:
-            self._render_static_map(track)
+        self.map_view.set_route(track)
         self.run_btn.setEnabled(True)
 
-    def _render_static_map(self, track):
-        """Render the route on OpenStreetMap to the preview label (no WebEngine)."""
+    # -- POIs --------------------------------------------------------------
+    def _on_poi_created(self, lat, lon, radius):
+        self.poi_panel.add_poi(lat, lon, radius)
+
+    def _on_poi_selected(self, idx):
+        self.poi_panel.list.setCurrentRow(idx)
+
+    def _on_pois_changed(self):
+        self.map_view.set_pois(self.poi_panel.pois)
+
+    def _on_preview_poi(self, idx):
+        if not self.gpx_path or not (0 <= idx < len(self.poi_panel.pois)):
+            return
+        p = self.poi_panel.pois[idx]
+        tmpdir = tempfile.mkdtemp(prefix="poi_preview_")
+        img = os.path.join(tmpdir, "pano.jpg")
+        meta = os.path.join(tmpdir, "meta.json")
+        cmd = [config.ais_python(), os.path.join(config.REPO_ROOT, "poi_preview.py"),
+               "--gpx", self.gpx_path, "--lat", str(p.lat), "--lon", str(p.lon),
+               "--out", img, "--meta", meta, "--zoom", "3"]
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            from svvideo.mapview import MapPanel, MapStyle
-            w = max(360, self.map_view.width())
-            h = max(360, self.map_view.height())
-            self.map_view.setText("Loading map…")
-            panel = MapPanel(track, w, h, style=MapStyle(border_width=0),
-                             cache_dir=os.path.join(config.REPO_ROOT, "cache", "tiles"))
-            img = panel.preview().convert("RGB")
-            qimg = QImage(img.tobytes(), img.width, img.height,
-                          img.width * 3, QImage.Format.Format_RGB888)
-            self.map_view.setPixmap(QPixmap.fromImage(qimg))
-            self.map_view.setScaledContents(False)
+            r = subprocess.run(cmd, cwd=config.REPO_ROOT, capture_output=True,
+                               text=True, timeout=120)
         except Exception as ex:
-            self.map_view.setText(f"Map preview unavailable:\n{ex}")
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Preview failed", str(ex))
+            return
+        QApplication.restoreOverrideCursor()
+        if not os.path.exists(meta):
+            QMessageBox.warning(self, "Preview failed",
+                                r.stderr[-500:] if r else "no metadata produced")
+            return
+        with open(meta) as f:
+            m = json.load(f)
+        if not m.get("found"):
+            QMessageBox.information(self, "No panorama",
+                                    "No Street View panorama found near this POI.")
+            return
+        dlg = PanoViewerDialog(m["image"], m["heading_deg"], m["bearing_deg"],
+                               p.pitch_deg, self)
+        if dlg.exec():
+            self.poi_panel.set_pitch(dlg.result_pitch())
+
+    def _write_pois_json(self):
+        if not self.poi_panel.pois:
+            return None
+        path = os.path.join(config.REPO_ROOT, "work", "gui_pois.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        poimod.save_pois(self.poi_panel.pois, path)
+        return path
 
     def _collect_opts(self) -> dict:
         opts = {
@@ -345,6 +343,9 @@ class MainWindow(QMainWindow):
                 "map_width": self.map_w.value(),
                 "map_height": self.map_h.value(),
             })
+        pois_path = self._write_pois_json()
+        if pois_path:
+            opts["pois"] = pois_path
         return opts
 
     def _run(self):
