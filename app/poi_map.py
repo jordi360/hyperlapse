@@ -73,6 +73,7 @@ var map=new maplibregl.Map({container:'map', attributionControl:false,
     dem:{type:'raster-dem',tiles:['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'],tileSize:256,encoding:'terrarium',maxzoom:14}
   }, layers:[{id:'sat',type:'raster',source:'sat'},{id:'lbl',type:'raster',source:'lbl'}], sky:{}}});
 map.addControl(new maplibregl.NavigationControl({showCompass:false}));
+new ResizeObserver(function(){ map.resize(); }).observe(document.getElementById('map'));
 
 function destPoint(lng,lat,brgDeg,distM){
   var R=6371000,d=distM/R,b=brgDeg*Math.PI/180,la1=lat*Math.PI/180,lo1=lng*Math.PI/180;

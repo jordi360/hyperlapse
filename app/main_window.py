@@ -11,7 +11,7 @@ import sys
 import subprocess
 import tempfile
 
-from PyQt6.QtCore import Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import Qt, QUrl, QEvent, pyqtSignal
 from PyQt6.QtGui import QAction, QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
@@ -20,6 +20,48 @@ from PyQt6.QtWidgets import (
     QStackedLayout, QTabWidget, QVBoxLayout, QWidget)
 
 _TRACK_EXTS = (".gpx", ".kml")
+
+
+def _has_track_url(md) -> bool:
+    return bool(md) and md.hasUrls() and any(
+        u.toLocalFile().lower().endswith(_TRACK_EXTS) for u in md.urls())
+
+
+class _DragOverlay(QWidget):
+    """Transient full-window overlay shown while a GPX/KML is dragged over the
+    app, so a drop is caught on any tab (the map web views otherwise eat it)."""
+    fileDropped = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.hide()
+        self.setStyleSheet("background: rgba(39,174,96,0.28);")
+        lay = QVBoxLayout(self)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl = QLabel("Drop a GPX / KML file to load the route")
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl.setStyleSheet("color:#fff;font:700 20px sans-serif;background:rgba(0,0,0,0.55);"
+                          "border:3px dashed #fff;border-radius:14px;padding:26px 44px;")
+        lay.addWidget(lbl)
+
+    def dragEnterEvent(self, e):
+        e.acceptProposedAction() if _has_track_url(e.mimeData()) else e.ignore()
+
+    def dragMoveEvent(self, e):
+        if _has_track_url(e.mimeData()):
+            e.acceptProposedAction()
+
+    def dragLeaveEvent(self, e):
+        self.hide()
+
+    def dropEvent(self, e):
+        self.hide()
+        for u in e.mimeData().urls():
+            p = u.toLocalFile()
+            if p.lower().endswith(_TRACK_EXTS):
+                self.fileDropped.emit(p)
+                break
 
 
 class _DropOverlay(QWidget):
@@ -98,6 +140,24 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._build_menu()
         self._wire_runner()
+
+        # Catch GPX/KML drops over ANY tab (map web views swallow drops, so we
+        # raise a transient overlay on drag, detected via an app-wide filter).
+        self._drag_overlay = _DragOverlay(self)
+        self._drag_overlay.fileDropped.connect(self._load_gpx)
+        app = QApplication.instance()
+        if app:
+            app.installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+            md = ev.mimeData() if hasattr(ev, "mimeData") else None
+            if _has_track_url(md) and not self._drag_overlay.isVisible():
+                self._drag_overlay.setGeometry(self.centralWidget().geometry())
+                self._drag_overlay.show()
+                self._drag_overlay.raise_()
+        return super().eventFilter(obj, ev)
 
     # -- UI ----------------------------------------------------------------
     def _build_ui(self):
@@ -341,7 +401,8 @@ class MainWindow(QMainWindow):
         except Exception as ex:
             QMessageBox.critical(self, "Route error", f"Could not read route:\n{ex}")
             return
-        self._apply_track(track, path, os.path.splitext(os.path.basename(path))[0])
+        self._apply_track(track, path, os.path.splitext(os.path.basename(path))[0],
+                          update_draw=True)
 
     def set_track_coords(self, track, label="drawn_route"):
         """Adopt an in-memory route (e.g. from the Draw tab): write it to a GPX
@@ -349,9 +410,9 @@ class MainWindow(QMainWindow):
         path = os.path.join(config.REPO_ROOT, "work", "drawn_route.gpx")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         gpxmod.write_gpx(track, path, name=label)
-        self._apply_track(track, path, label)
+        self._apply_track(track, path, label, update_draw=False)
 
-    def _apply_track(self, track, path, label):
+    def _apply_track(self, track, path, label, update_draw=True):
         self.gpx_path = path
         self.track = track
         km = _haversine_km(track)
@@ -361,6 +422,8 @@ class MainWindow(QMainWindow):
         self.out_edit.setText(os.path.join(home, f"{label}_hyperlapse.mp4"))
         self.map_view.set_route(track)
         self.flyover.set_track(track, os.path.join(home, f"{label}_flyover.mp4"))
+        if update_draw:
+            self.route_draw.load_track(track)
         self.run_btn.setEnabled(True)
 
     # -- POIs --------------------------------------------------------------

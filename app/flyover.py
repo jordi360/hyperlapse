@@ -13,6 +13,7 @@ import os
 import subprocess
 
 from PyQt6.QtCore import Qt, QUrl, QObject, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QPixmap
 from PyQt6.QtWebChannel import QWebChannel
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
@@ -54,9 +55,12 @@ var map=new maplibregl.Map({
 });
 
 document.getElementById('resetbtn').onclick=function(){ map.easeTo({pitch:0, bearing:0, duration:400}); };
+new ResizeObserver(function(){ map.resize(); }).observe(document.getElementById('map'));
 var coords=[], cum=[], total=0, lineColor='#ffe000', exaggeration=1.4;
-var DRONE={zoom:15, pitch:70, lead:70, hvar:0.35, cycles:1.4};
-window.setDroneParams=function(o){ for(var k in o) DRONE[k]=o[k]; };
+var camCoords=[], camCum=[], tgtCoords=[], tgtCum=[];   // smoothed camera + look-at paths
+var camBearing=[], camCx=[], camCy=[];                 // precomputed per-frame camera track
+var DRONE={zoom:14.5, pitch:68, lead:120, back:220, camSmoothM:300, tgtSmoothM:80, hvar:0.12, cycles:1.0};
+window.setDroneParams=function(o){ for(var k in o) DRONE[k]=o[k]; recomputePaths(); };
 function destPoint(lng,lat,brgDeg,distM){
   var R=6371000,d=distM/R,b=brgDeg*Math.PI/180,la1=lat*Math.PI/180,lo1=lng*Math.PI/180;
   var la2=Math.asin(Math.sin(la1)*Math.cos(d)+Math.cos(la1)*Math.sin(d)*Math.cos(b));
@@ -75,6 +79,36 @@ function posAt(t){var d=t*total,i=0; while(i<cum.length-1 && cum[i+1]<d) i++;
   return [coords[i][0]+(coords[i+1][0]-coords[i][0])*f, coords[i][1]+(coords[i+1][1]-coords[i][1])*f];}
 function lineFeature(c){return {type:'Feature',geometry:{type:'LineString',coordinates:c}};}
 function ptFeature(p){return {type:'Feature',geometry:{type:'Point',coordinates:p}};}
+function cumOf(c){var u=[0],t=0; for(var i=1;i<c.length;i++){t+=haversine(c[i-1],c[i]);u.push(t);} return u;}
+function smoothPath(c,cu,windowM){var n=c.length; if(n<3) return c.slice();
+  var avg=cu[n-1]/(n-1), w=Math.max(1,Math.round((windowM/avg)/2)), out=[];
+  for(var i=0;i<n;i++){var a=Math.max(0,i-w),b=Math.min(n-1,i+w),sx=0,sy=0,k=0;
+    for(var j=a;j<=b;j++){sx+=c[j][0];sy+=c[j][1];k++;} out.push([sx/k,sy/k]);}
+  return out;}
+function posAtDist(c,cu,dist){ if(!c||c.length<2) return (c&&c[0])||[0,0];
+  var L=cu[cu.length-1]; dist=Math.max(0,Math.min(L,dist)); var i=0;
+  while(i<cu.length-1 && cu[i+1]<dist) i++; if(i>=c.length-1) return c[c.length-1];
+  var seg=cu[i+1]-cu[i], f=seg>0?(dist-cu[i])/seg:0;
+  return [c[i][0]+(c[i+1][0]-c[i][0])*f, c[i][1]+(c[i+1][1]-c[i][1])*f];}
+function recomputePaths(){ if(coords.length<2) return;
+  camCoords=smoothPath(coords,cum,DRONE.camSmoothM); camCum=cumOf(camCoords);
+  tgtCoords=smoothPath(coords,cum,DRONE.tgtSmoothM); tgtCum=cumOf(tgtCoords); }
+function smoothAngles(a,W){var n=a.length,out=[];for(var i=0;i<n;i++){var s=0,c=0;
+  for(var j=Math.max(0,i-W);j<=Math.min(n-1,i+W);j++){var r=a[j]*Math.PI/180;s+=Math.sin(r);c+=Math.cos(r);}
+  out.push((Math.atan2(s,c)*180/Math.PI+360)%360);} return out;}
+function smoothArr(a,W){var n=a.length,out=[];for(var i=0;i<n;i++){var s=0,k=0;
+  for(var j=Math.max(0,i-W);j<=Math.min(n-1,i+W);j++){s+=a[j];k++;} out.push(s/k);} return out;}
+// Build the full camera track for the render, then low-pass it over frames so the
+// camera turns slowly and smoothly (Relive-style), regardless of route wiggles.
+window.precompute=function(n){
+  recomputePaths();
+  var rb=[],cx=[],cy=[];
+  for(var i=0;i<n;i++){ var t=n>1?i/(n-1):0, d=t*total;
+    var tg=posAtDist(tgtCoords,tgtCum,d+DRONE.lead), ca=posAtDist(camCoords,camCum,d-DRONE.back);
+    rb.push(bearing(ca,tg)); cx.push(tg[0]); cy.push(tg[1]); }
+  var W=Math.max(2, Math.round(n*0.06));   // temporal window ~6% of the clip
+  camBearing=smoothAngles(rb,W); camCx=smoothArr(cx,W); camCy=smoothArr(cy,W);
+};
 function polyUpTo(t){var d=t*total,out=[],i=0;
   while(i<coords.length && cum[i]<=d){ out.push(coords[i]); i++; }
   out.push(posAt(t)); return out;}   // traveled portion + current tip
@@ -111,6 +145,7 @@ window.setRoute=function(c, color, exag){
   coords=c; lineColor=color||lineColor; exaggeration=exag||exaggeration;
   cum=[0]; total=0;
   for(var i=1;i<coords.length;i++){ total+=haversine(coords[i-1],coords[i]); cum.push(total); }
+  recomputePaths();
   if(map.loaded()) setupTerrainAndLine(); else map.once('load', setupTerrainAndLine);
   var b=new maplibregl.LngLatBounds(coords[0],coords[0]);
   coords.forEach(function(p){b.extend(p);});
@@ -119,18 +154,19 @@ window.setRoute=function(c, color, exag){
 
 var capturedFor=-1;
 window.renderFrame=function(i, t){
-  // sample bearing over a short look-ahead so it isn't jittery
-  var rider=posAt(t), ahead=posAt(Math.min(1,t+0.012)), brg=bearing(rider,ahead);
+  var rider=posAt(t);
   if(map.getSource('trail')) map.getSource('trail').setData(lineFeature(polyUpTo(t)));
   if(map.getSource('head')) map.getSource('head').setData(ptFeature(rider));
-  // centre a bit AHEAD of the rider so the rider sits low and the path leads
-  // forward (chase-drone framing); add organic zoom/tilt/sway so it's not static.
-  var center = destPoint(rider[0],rider[1], brg, DRONE.lead);
-  var zoom = DRONE.zoom + DRONE.hvar*1.0*Math.sin(2*Math.PI*DRONE.cycles*t);
-  var pitch = Math.max(20, Math.min(82,
-      DRONE.pitch + DRONE.hvar*5.0*Math.sin(2*Math.PI*0.8*t)));
-  var sway = DRONE.hvar*6.0*Math.sin(2*Math.PI*0.7*t + 1.0);
-  map.jumpTo({center:center, bearing:brg+sway, pitch:pitch, zoom:zoom});
+  // Use the precomputed, temporally-smoothed camera track when available; else
+  // fall back to an on-the-fly estimate from the smoothed paths.
+  var brg, center;
+  if(camBearing.length > i){ brg=camBearing[i]; center=[camCx[i], camCy[i]]; }
+  else { if(!camCoords.length) recomputePaths(); var d=t*total;
+    center=posAtDist(tgtCoords,tgtCum,d+DRONE.lead);
+    brg=bearing(posAtDist(camCoords,camCum,d-DRONE.back), center); }
+  var pitch = Math.max(20, Math.min(82, DRONE.pitch + DRONE.hvar*4.0*Math.sin(2*Math.PI*DRONE.cycles*t)));
+  var zoom = DRONE.zoom + DRONE.hvar*0.5*Math.sin(2*Math.PI*0.8*t);
+  map.jumpTo({center:center, bearing:brg, pitch:pitch, zoom:zoom});
   capturedFor=-1;
   var cap=function(){ if(capturedFor===i) return; capturedFor=i;
     var url=map.getCanvas().toDataURL('image/jpeg',0.92);
@@ -191,9 +227,11 @@ class FlyoverWidget(QWidget):
         form.addRow("Closeness (zoom):", self.zoom)
         self.pitch = QSpinBox(); self.pitch.setRange(20, 82); self.pitch.setValue(70)
         form.addRow("Camera tilt:", self.pitch)
-        self.lead = QSpinBox(); self.lead.setRange(0, 300); self.lead.setValue(70); self.lead.setSuffix(" m")
+        self.lead = QSpinBox(); self.lead.setRange(0, 400); self.lead.setValue(120); self.lead.setSuffix(" m")
         form.addRow("Look-ahead:", self.lead)
-        self.motion = QSpinBox(); self.motion.setRange(0, 100); self.motion.setValue(35); self.motion.setSuffix(" %")
+        self.smooth = QSpinBox(); self.smooth.setRange(0, 100); self.smooth.setValue(60); self.smooth.setSuffix(" %")
+        form.addRow("Path smoothness:", self.smooth)
+        self.motion = QSpinBox(); self.motion.setRange(0, 100); self.motion.setValue(20); self.motion.setSuffix(" %")
         form.addRow("Cinematic motion:", self.motion)
         self.exag = QDoubleSpinBox(); self.exag.setRange(1.0, 3.0); self.exag.setValue(1.4); self.exag.setSingleStep(0.1)
         form.addRow("Terrain exaggeration:", self.exag)
@@ -218,7 +256,59 @@ class FlyoverWidget(QWidget):
         self.progress = QProgressBar(); v.addWidget(self.progress)
         self.status = QLabel("Loading map…"); v.addWidget(self.status)
 
+        # Progress overlay shown during render. The capture view is resized to the
+        # output resolution (and would otherwise overflow/garble the panels), so we
+        # cover it with this — and use the latest rendered frame as a live backdrop.
+        self._overlay = QWidget(self)
+        self._overlay.setStyleSheet("background:#11151c;")
+        self._ov_bg = QLabel(self._overlay)                # latest frame, fills overlay
+        self._ov_bg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._ov_bg.setStyleSheet("background:#11151c;")
+        self._ov_frame = None                              # QPixmap of the latest frame
+        self._ov_panel = QWidget(self._overlay)            # translucent progress card
+        self._ov_panel.setStyleSheet(
+            "background: rgba(10,14,20,0.66); border-radius:14px;")
+        pl = QVBoxLayout(self._ov_panel)
+        pl.setContentsMargins(28, 22, 28, 22)
+        pl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._ov_title = QLabel("Rendering fly-over…")
+        self._ov_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._ov_title.setStyleSheet("color:#fff;font:700 20px sans-serif;background:transparent;")
+        self._ov_bar = QProgressBar(); self._ov_bar.setFixedWidth(360)
+        self._ov_detail = QLabel("")
+        self._ov_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._ov_detail.setStyleSheet("color:#dfe6ee;background:transparent;")
+        ov_cancel = QPushButton("Cancel"); ov_cancel.clicked.connect(self._cancel)
+        pl.addWidget(self._ov_title); pl.addSpacing(10)
+        pl.addWidget(self._ov_bar, alignment=Qt.AlignmentFlag.AlignCenter)
+        pl.addSpacing(6); pl.addWidget(self._ov_detail); pl.addSpacing(14)
+        pl.addWidget(ov_cancel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self._overlay.hide()
+
         self.web.setHtml(_html(), QUrl.fromLocalFile(_MAPLIBRE_DIR + os.sep))
+
+    def _layout_overlay(self):
+        r = self.rect()
+        self._overlay.setGeometry(r)
+        self._ov_bg.setGeometry(0, 0, r.width(), r.height())
+        if self._ov_frame:
+            self._ov_bg.setPixmap(self._ov_frame.scaled(
+                r.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation))
+        self._ov_panel.adjustSize()
+        self._ov_panel.move((r.width() - self._ov_panel.width()) // 2,
+                            (r.height() - self._ov_panel.height()) // 2)
+
+    def _set_overlay_frame(self, jpeg_bytes):
+        pm = QPixmap()
+        if pm.loadFromData(jpeg_bytes):
+            self._ov_frame = pm
+            self._layout_overlay()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if getattr(self, "_overlay", None) and self._overlay.isVisible():
+            self._layout_overlay()
 
     # -- setup -------------------------------------------------------------
     def set_track(self, track, default_out=None):
@@ -265,15 +355,25 @@ class FlyoverWidget(QWidget):
         self._rendering = True
         self.render_btn.setEnabled(False)
         self.progress.setRange(0, self._n)
+        self._ov_frame = None; self._ov_bg.clear()
+        self._ov_bar.setRange(0, self._n); self._ov_bar.setValue(0)
+        self._ov_title.setText("Rendering fly-over…"); self._ov_detail.setText("Preparing…")
+        self._overlay.show(); self._overlay.raise_(); self._layout_overlay()
         # Render at the chosen resolution regardless of the window size: pin the
         # web view to that pixel size (frames are normalised to it on capture).
         self._w, self._h = (int(x) for x in self.res.currentText().split("x"))
         self.web.setMinimumSize(self._w, self._h)
         self.web.setMaximumSize(self._w, self._h)
         hvar = self.motion.value() / 100.0
+        sm = self.smooth.value() / 100.0
+        cam_smooth = 60 + sm * 440          # camera path smoothing window (m)
+        tgt_smooth = 20 + sm * 120          # look-at path smoothing window (m)
+        back = 150 + sm * 150               # bearing baseline behind the target (m)
         self.web.page().runJavaScript(
             f"setDroneParams({{zoom:{self.zoom.value()}, pitch:{self.pitch.value()}, "
-            f"lead:{self.lead.value()}, hvar:{hvar:.3f}, cycles:1.4}});")
+            f"lead:{self.lead.value()}, back:{back:.0f}, camSmoothM:{cam_smooth:.0f}, "
+            f"tgtSmoothM:{tgt_smooth:.0f}, hvar:{hvar:.3f}, cycles:1.0}});")
+        self.web.page().runJavaScript(f"precompute({self._n});")  # smooth camera track
         QApplication.processEvents()
         QTimer.singleShot(600, self._capture_next)  # let MapLibre resize/settle
 
@@ -285,6 +385,7 @@ class FlyoverWidget(QWidget):
             return
         t = self._i / max(1, self._n - 1)
         self.status.setText(f"Rendering frame {self._i+1}/{self._n}…")
+        self._ov_detail.setText(f"Frame {self._i+1} / {self._n}")
         self.web.page().runJavaScript(f"renderFrame({self._i}, {t:.6f});")
         # safety: if no frame callback arrives, retry
         self._watchdog = QTimer(self); self._watchdog.setSingleShot(True)
@@ -299,15 +400,17 @@ class FlyoverWidget(QWidget):
         try:
             import io
             from PIL import Image
-            b64 = dataurl.split(",", 1)[1]
-            img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+            raw = base64.b64decode(dataurl.split(",", 1)[1])
+            img = Image.open(io.BytesIO(raw)).convert("RGB")
             if img.size != (self._w, self._h):     # normalise (devicePixelRatio etc.)
                 img = img.resize((self._w, self._h), Image.LANCZOS)
             img.save(os.path.join(self._frames_dir, f"frame_{i:06d}.jpg"), quality=92)
+            self._set_overlay_frame(raw)           # live preview backdrop
         except Exception as e:
             self.status.setText(f"Frame {i} capture error: {e}")
         self._i += 1
         self.progress.setValue(self._i)
+        self._ov_bar.setValue(self._i)
         QTimer.singleShot(0, self._capture_next)
 
     def _restore_view(self):
@@ -318,6 +421,8 @@ class FlyoverWidget(QWidget):
         self._rendering = False
         self._restore_view()
         self.status.setText("Encoding video…")
+        self._ov_title.setText("Encoding video…"); self._ov_detail.setText("")
+        QApplication.processEvents()                 # let the overlay repaint
         out = self.out_edit.text().strip()
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
         cmd = [_ffmpeg(), "-y", "-framerate", str(self.fps.value()),
@@ -335,9 +440,11 @@ class FlyoverWidget(QWidget):
         finally:
             import shutil
             shutil.rmtree(self._frames_dir, ignore_errors=True)
+            self._overlay.hide()
 
     def _cancel(self):
         self._rendering = False
         self._restore_view()
+        self._overlay.hide()
         self.status.setText("Cancelled.")
         self.render_btn.setEnabled(bool(self.track))

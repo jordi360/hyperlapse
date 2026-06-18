@@ -240,8 +240,9 @@ the same area reuse them.
 
 ## Desktop app (GUI)
 
-A PyQt6 desktop app wraps the same pipeline: **drop a GPX or KML file onto the
-map**, see the track on satellite imagery, tweak the settings, and watch a progress bar with
+A PyQt6 desktop app wraps the same pipeline: **drop a GPX or KML file onto any
+tab** (a "drop to load" overlay appears while dragging), see the track on
+satellite imagery, tweak the settings, and watch a progress bar with
 live **render speed (frames/s)** and **ETA**. One GPX, two output modes shown as
 tabs: **Hyperlapse** (Street View) and **Fly-over (3D)** (satellite + terrain).
 
@@ -399,13 +400,21 @@ per‑pair crossfades.
 
 ## Draw a route (no GPX needed)
 
-The **Draw route** tab lets you build a route from scratch: click waypoints on
-the OpenStreetMap map and the path is **snapped to roads** (centered on streets)
-via [OSRM](https://project-osrm.org/) driving routing. **Undo** / **Clear** while
-you go, then **Export GPX…** to a file, or send it straight into the system with
-**→ Hyperlapse** / **→ Fly-over** (it's written to a GPX and loaded like any
-route). Routing uses the public OSRM demo by default (light use); set
-`SV_OSRM_URL` to self-host or use another server.
+The **Draw route** tab lets you build a route from scratch on an OpenStreetMap
+map; the path is **snapped to roads** (centered on streets) via
+[OSRM](https://project-osrm.org/) driving routing:
+
+- **Search** a city/address (Nominatim) to jump there.
+- **Click** to add a waypoint, **click the route line** to insert one between
+  two existing points, **drag** a marker to move it, **right-click** a marker to
+  delete it; plus **Undo** / **Clear**.
+- **Export GPX…** to a file, or send it straight into the system with
+  **→ Hyperlapse** / **→ Fly-over** (it's written to a GPX and loaded like any route).
+- You can also **drop a GPX/KML here** to import it as the line plus a handful of
+  editable waypoints, then tweak it (editing re-snaps to roads).
+
+Routing uses the public OSRM demo by default (light use); set `SV_OSRM_URL` to
+self-host or use another server. (Geocoding uses the public Nominatim service.)
 
 ---
 
@@ -458,14 +467,16 @@ The app has two modes as tabs sharing the same GPX — **Hyperlapse** and
 and press **Render fly-over**.
 
 It uses **MapLibre GL** with **ESRI World Imagery** (satellite) draped over free
-**Terrarium** elevation — no API key required. The camera flies *behind and
-above* the rider looking forward (the rider sits low, the path leads into the
-distance), with gentle organic zoom/tilt/sway so it feels cinematic rather than
-static. Controls: duration, fps, **closeness (zoom)**, **camera tilt**,
-**look-ahead**, **cinematic motion** (how much the height/tilt breathe), terrain
-exaggeration, track colour, resolution. A faint line shows the full route for
-context while a bright trail grows from the start marker to the moving head.
-Frames are captured from the WebGL canvas and encoded with ffmpeg
+**Terrarium** elevation — no API key required. The camera does **not** rigidly
+track the rider; instead it glides along a **smoothed camera path** and looks at
+a smoothed point ahead, and the whole camera track (position + bearing) is
+**low-pass filtered over the frames** so it turns slowly and softly — orbiting
+the route rather than mirroring every wiggle (Relive‑style). Controls: duration,
+fps, **closeness (zoom)**, **camera tilt**, **look-ahead**, **path smoothness**
+(how much the camera path is smoothed), **cinematic motion** (gentle height/tilt
+breathing), terrain exaggeration, track colour, resolution. A faint line shows
+the full route while a bright trail grows from the start marker to the moving
+head. Frames are captured from the WebGL canvas and encoded with ffmpeg
 ([app/flyover.py](app/flyover.py)).
 
 > Quality depends on your GPU (it renders WebGL terrain in real time). Higher
