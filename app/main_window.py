@@ -16,8 +16,8 @@ from PyQt6.QtGui import QAction, QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter, QVBoxLayout,
-    QWidget)
+    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox, QTabWidget,
+    QVBoxLayout, QWidget)
 
 # svvideo.gpx / svvideo.poi are dependency-light, safe to import in the GUI env.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -47,11 +47,14 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{config.APP_NAME} — Street View Hyperlapse")
-        self.resize(1040, 720)
+        self.resize(1100, 740)
+        self.setMinimumSize(820, 480)   # keep it freely resizable (not just maximize)
         self.setAcceptDrops(True)
 
         self.gpx_path = None
         self.track = None
+        self.rig_cameras = []        # [] = single forward camera
+        self.rig_direction = "forward"
         self.runner = PipelineRunner(self)
         self._build_ui()
         self._build_menu()
@@ -59,9 +62,10 @@ class MainWindow(QMainWindow):
 
     # -- UI ----------------------------------------------------------------
     def _build_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        root = QHBoxLayout(central)
+        # The whole hyperlapse UI is one tab; the fly-over is a second tab.
+        hyper = QWidget()
+        root = QHBoxLayout(hyper)
+        self._hyper_tab = hyper
 
         # Left: map preview + drop hint
         left = QVBoxLayout()
@@ -72,7 +76,7 @@ class MainWindow(QMainWindow):
         left.addWidget(self.drop_hint)
 
         self.map_view = PoiMapView()
-        self.map_view.setMinimumSize(520, 520)
+        self.map_view.setMinimumSize(320, 320)
         self.map_view.poiCreated.connect(self._on_poi_created)
         self.map_view.poiSelected.connect(self._on_poi_selected)
         left.addWidget(self.map_view, 1)
@@ -82,18 +86,35 @@ class MainWindow(QMainWindow):
         left.addWidget(self.info)
         root.addLayout(left, 3)
 
-        # Right: settings + POI panel (split) and progress at the bottom
+        # Right: settings + POI panel inside a scroll area (so a small window
+        # can still reach everything), with the Run/progress controls pinned below.
         right = QVBoxLayout()
-        split = QSplitter(Qt.Orientation.Vertical)
-        split.addWidget(self._options_panel())
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner = QWidget()
+        iv = QVBoxLayout(inner)
+        iv.setContentsMargins(0, 0, 0, 0)
+        iv.addWidget(self._options_panel())
         self.poi_panel = PoiPanel()
         self.poi_panel.poisChanged.connect(self._on_pois_changed)
         self.poi_panel.previewRequested.connect(self._on_preview_poi)
-        split.addWidget(self.poi_panel)
-        split.setSizes([460, 240])
-        right.addWidget(split, 1)
+        iv.addWidget(self.poi_panel)
+        iv.addStretch(0)
+        scroll.setWidget(inner)
+        scroll.setMinimumWidth(380)
+        right.addWidget(scroll, 1)
         right.addWidget(self._progress_panel())
         root.addLayout(right, 2)
+
+        # Tabs: Hyperlapse (above) + 3D fly-over. Both share the loaded GPX.
+        from .flyover import FlyoverWidget
+        self.flyover = FlyoverWidget()
+        self.tabs = QTabWidget()
+        self.tabs.addTab(hyper, "Hyperlapse")
+        self.tabs.addTab(self.flyover, "Fly-over (3D)")
+        self.setCentralWidget(self.tabs)
 
     def _options_panel(self) -> QWidget:
         box = QGroupBox("Settings")
@@ -172,8 +193,23 @@ class MainWindow(QMainWindow):
         mf.addRow("Panel size:", mwh_w)
         form.addRow(self.map_group)
 
+        rig_row = QHBoxLayout()
+        self.rig_btn = QPushButton("Camera rig…"); self.rig_btn.clicked.connect(self._open_rig)
+        self.rig_lbl = QLabel("1 camera · forward"); self.rig_lbl.setStyleSheet("color:#888;")
+        rig_row.addWidget(self.rig_btn); rig_row.addWidget(self.rig_lbl, 1)
+        rig_w = QWidget(); rig_w.setLayout(rig_row)
+        form.addRow("Rig:", rig_w)
+
         self._update_speed()
         return box
+
+    def _open_rig(self):
+        from .rig_dialog import RigDialog
+        dlg = RigDialog(self.gpx_path, self.rig_cameras, self.rig_direction, self)
+        if dlg.exec():
+            self.rig_cameras, self.rig_direction = dlg.result_rig()
+            n = len(self.rig_cameras)
+            self.rig_lbl.setText(f"{n} camera{'s' if n != 1 else ''} · {self.rig_direction}")
 
     def _progress_panel(self) -> QWidget:
         box = QFrame()
@@ -200,7 +236,8 @@ class MainWindow(QMainWindow):
         self.logbox = QPlainTextEdit(); self.logbox.setReadOnly(True)
         self.logbox.setMaximumBlockCount(500)
         self.logbox.setStyleSheet("font-family:monospace;font-size:11px;")
-        self.logbox.setMinimumHeight(150)
+        self.logbox.setMinimumHeight(70)
+        self.logbox.setMaximumHeight(160)
         v.addWidget(self.logbox)
         return box
 
@@ -258,8 +295,10 @@ class MainWindow(QMainWindow):
         self.info.setText(f"{os.path.basename(path)} — {len(track):,} points, {km:,.1f} km")
         self.drop_hint.setText(f"✓ {os.path.basename(path)} loaded")
         base = os.path.splitext(os.path.basename(path))[0]
-        self.out_edit.setText(os.path.join(os.path.expanduser("~"), f"{base}_hyperlapse.mp4"))
+        home = os.path.expanduser("~")
+        self.out_edit.setText(os.path.join(home, f"{base}_hyperlapse.mp4"))
         self.map_view.set_route(track)
+        self.flyover.set_track(track, os.path.join(home, f"{base}_flyover.mp4"))
         self.run_btn.setEnabled(True)
 
     # -- POIs --------------------------------------------------------------
@@ -346,6 +385,14 @@ class MainWindow(QMainWindow):
         pois_path = self._write_pois_json()
         if pois_path:
             opts["pois"] = pois_path
+        if self.rig_direction != "forward":
+            opts["direction"] = self.rig_direction
+        if len(self.rig_cameras) > 1:
+            from svvideo import rig as rigmod
+            path = os.path.join(config.REPO_ROOT, "work", "gui_rig.json")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            rigmod.save_rig(self.rig_cameras, path)
+            opts["rig"] = path
         return opts
 
     def _run(self):

@@ -241,7 +241,8 @@ the same area reuse them.
 
 A PyQt6 desktop app wraps the same pipeline: **drag a GPX file in**, see the track
 on an interactive OpenStreetMap, tweak the settings, and watch a progress bar with
-live **render speed (frames/s)** and **ETA**.
+live **render speed (frames/s)** and **ETA**. One GPX, two output modes shown as
+tabs: **Hyperlapse** (Street View) and **Fly-over (3D)** (satellite + terrain).
 
 <p align="center">
   <img src="docs/images/08_gui.jpg" width="820" alt="Hyperlapse desktop app">
@@ -261,11 +262,15 @@ the renderer as a subprocess using the interpreter in
 `SV_AIS_PYTHON` environment variable), parsing its `--progress-json` output to
 drive the progress bar.
 
-**Map & POIs:** the route is shown on an interactive Leaflet/OpenStreetMap view
-where you can place Points of Interest (see below). The 3D panorama preview uses
-three.js. Both run on QtWebEngine, set up the way the proven `cv_app` project
-does — QtWebEngine is imported before `QApplication` and we do **not** set
-`AA_ShareOpenGLContexts` (that combination is what kept crashing the GPU process).
+**Map & POIs:** both tabs use the same **MapLibre GL** map (ESRI World Imagery
+satellite + place labels + Terrarium 3D terrain). The Hyperlapse tab opens
+top-down for placing Points of Interest (see below); right-drag tilts it into 3D
+relief, and the **⌖ Flat / North** button resets to a flat, north-up view. The
+Fly-over tab uses the same scene with the drone camera.
+The 3D panorama preview uses three.js. All run on QtWebEngine, set up the way the
+proven `cv_app` project does — QtWebEngine is imported before `QApplication` and
+we do **not** set `AA_ShareOpenGLContexts` (that combination is what kept crashing
+the GPU process). Remote tiles are enabled via `LocalContentCanAccessRemoteUrls`.
 
 **Customising the splash / branding:** edit the values at the top of
 [`app/config.py`](app/config.py) — `APP_NAME`, `VERSION`, `AUTHOR`, `QUOTE`,
@@ -294,6 +299,8 @@ logo. These appear on the splash screen and the About dialog.
 | `--smooth` | 5 | heading smoothing window (drive mode) |
 | `--device` | cpu | `cpu` \| `cuda` (GPU strongly recommended) |
 | `--pois` | – | JSON file of points of interest (camera eases to look at each) |
+| `--rig` | – | JSON camera-rig file; one video per camera (own pan/tilt/fov) |
+| `--direction` | forward | `forward` \| `backward` \| `both` |
 | `--show-map` | off | overlay an OpenStreetMap route panel with a position marker |
 | `--map-position` | bottom | `top` \| `bottom` |
 | `--map-align` | right | `left` \| `center` \| `right` |
@@ -336,16 +343,20 @@ svvideo/
   projection.py  equirect→perspective via equilib (the verified convention)
   mapview.py     OpenStreetMap overlay (tiles + track + position marker)
   poi.py         points of interest: model, weight, heading/pitch blend
-  video.py       ffmpeg frame→mp4 assembly
-  pipeline.py    orchestration + config
+  rig.py         camera rig: model + JSON (pan/tilt/fov per camera)
+  video.py       ffmpeg frame→mp4 assembly + concat
+  pipeline.py    orchestration + config (multi-camera, both directions, batches)
 make_video.py    command-line interface
 poi_preview.py   downloads the pano closest to a POI (for the GUI pitch picker)
+rig_preview.py   renders each rig camera's view from a track pano (GUI preview)
 app/             PyQt6 desktop GUI
   main.py        entry point (splash → main window)
   main_window.py drag-drop, options, progress, POI wiring
-  poi_map.py     interactive Leaflet map + POI click/drag (QWebChannel)
+  poi_map.py     interactive MapLibre satellite map + POI click/drag (QWebChannel)
   poi_panel.py   POI list + editor
   pano_viewer.py three.js equirectangular panorama viewer (pitch picker)
+  rig_dialog.py  camera-rig editor + per-camera preview thumbnails
+  flyover.py     MapLibre 3D fly-over (satellite+terrain, growing track) → mp4
   runner.py      runs the pipeline subprocess, parses progress
   splash.py      splash screen
   config.py      branding + runtime config (EDIT THIS)
@@ -381,6 +392,71 @@ Deliberately left as a note: the current perspective approach already gives a go
 cinematic result for far less computation. Lighter‑weight approximations that
 need no 3D are already available: `--interpolate-fps` (optical‑flow tweening) or
 per‑pair crossfades.
+
+---
+
+## Camera rig & both directions
+
+Instead of a single forward camera, you can mount a **rig of cameras on the
+"car"** (the panorama) — each with its own **pan** (relative to travel: 0 =
+forward, +90 = right, −90 = left, 180 = backward) and **tilt** — and get **one
+video per camera** in a single run (the panoramas are downloaded once and every
+camera renders from them). Great for capturing the **building facades on both
+sides** plus the forward view at the same time.
+
+You can also render the route in **both travel directions** (forward and the
+reversed drive) — useful since the panoramas already exist.
+
+In the **desktop app**: **Camera rig…** opens an editor where you add cameras
+(name, pan, tilt, fov, follow‑POIs, map‑overlay), choose the direction
+(forward / backward / both), and **Preview from track** to download one
+panorama and see each camera's view before rendering. Each camera/direction
+becomes its own output file (`<out>_<camera>[_rev].mp4`); per‑camera you keep all
+the usual options (map overlay, etc.).
+
+On the **command line**:
+
+```bash
+python make_video.py "route.gpx" -o out.mp4 --rig rig.json --direction both
+```
+
+```json
+[
+  {"name": "forward", "pan_deg": 0,   "tilt_deg": 0, "follow_pois": true},
+  {"name": "left",    "pan_deg": -90, "tilt_deg": 0, "follow_pois": false},
+  {"name": "right",   "pan_deg": 90,  "tilt_deg": 0, "follow_pois": false}
+]
+```
+
+By default `follow_pois` is on for the forward camera only; side/back cameras
+stay fixed relative to travel (so facade views don't swing toward POIs).
+
+---
+
+## 3D fly-over videos
+
+A second kind of video: a **bird's-eye fly-over** of the route over satellite
+imagery and 3D terrain, with the track **growing** along the path as a **drone
+chase camera** follows the rider (think Relive / Google Earth).
+
+The app has two modes as tabs sharing the same GPX — **Hyperlapse** and
+**Fly-over (3D)**. On the Fly-over tab the route previews live; set the options
+and press **Render fly-over**.
+
+It uses **MapLibre GL** with **ESRI World Imagery** (satellite) draped over free
+**Terrarium** elevation — no API key required. The camera flies *behind and
+above* the rider looking forward (the rider sits low, the path leads into the
+distance), with gentle organic zoom/tilt/sway so it feels cinematic rather than
+static. Controls: duration, fps, **closeness (zoom)**, **camera tilt**,
+**look-ahead**, **cinematic motion** (how much the height/tilt breathe), terrain
+exaggeration, track colour, resolution. A faint line shows the full route for
+context while a bright trail grows from the start marker to the moving head.
+Frames are captured from the WebGL canvas and encoded with ffmpeg
+([app/flyover.py](app/flyover.py)).
+
+> Quality depends on your GPU (it renders WebGL terrain in real time). Higher
+> resolutions and longer durations take proportionally longer because each frame
+> waits for its imagery/terrain tiles to load before capture.
 
 ---
 

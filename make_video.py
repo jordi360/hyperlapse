@@ -19,6 +19,7 @@ import sys
 
 from svvideo.pipeline import Config, run
 from svvideo import poi as poimod
+from svvideo import rig as rigmod
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -67,6 +68,11 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--pois", default=None,
                    help="path to a JSON file of points of interest (camera eases to look "
                         "at each while passing it)")
+    g.add_argument("--rig", default=None,
+                   help="path to a JSON camera-rig file; renders one video per camera "
+                        "(each with its own pan/tilt/fov)")
+    g.add_argument("--direction", choices=["forward", "backward", "both"], default="forward",
+                   help="travel direction(s) to render (both = forward + reversed)")
 
     g = p.add_argument_group("map overlay (OpenStreetMap)")
     g.add_argument("--show-map", action="store_true",
@@ -107,6 +113,8 @@ def main(argv=None):
         heading_mode=args.heading_mode, fixed_heading=args.fixed_heading,
         smooth_window=args.smooth, device=args.device,
         pois=poimod.load_pois(args.pois) if args.pois else [],
+        cameras=rigmod.load_rig(args.rig) if args.rig else [],
+        direction=args.direction,
         show_map=args.show_map, map_position=args.map_position, map_align=args.map_align,
         map_width=args.map_width, map_height=args.map_height, map_zoom=args.map_zoom,
         map_margin=args.map_margin, map_opacity=args.map_opacity,

@@ -10,7 +10,7 @@ from typing import List, Optional
 
 from PIL import Image
 
-from . import gpx, route, fetch, poi as poimod
+from . import gpx, route, fetch, poi as poimod, rig as rigmod
 from .projection import PerspectiveRenderer, smooth_headings
 
 
@@ -51,6 +51,10 @@ class Config:
 
     # Points of interest: the camera eases to look at these while passing them.
     pois: List = field(default_factory=list)  # list of poi.POI
+
+    # Camera rig: one video per camera. Empty = a single forward camera.
+    cameras: List = field(default_factory=list)  # list of rig.Camera
+    direction: str = "forward"                    # forward | backward | both
 
     # Map overlay (OpenStreetMap)
     show_map: bool = False
@@ -223,71 +227,82 @@ def _split_pts(pts, batch_km):
     return [b for b in batches if len(b) >= 2] or [pts]
 
 
-def _render_segment(cfg, seg_pts, seg_out, renderer, map_panel, map_composite,
-                    prog, prev_last_id, frame_budget):
-    """Find→download→render→encode one batch.
-
-    Returns (path, last_pano_id, n_frames) or None if the segment had no usable
-    Street View coverage (so the caller can skip it without aborting the job).
-    """
-    import shutil
+def _fetch_segment(cfg, seg_pts, prev_last_id, frame_budget, prog):
+    """Find + download one batch's panoramas. Returns (panos, last_pano_id);
+    panos is [] if the stretch had no usable coverage."""
     samples = route.resample(seg_pts, cfg.spacing_m)
     panos = fetch.find_panos_along_route(
         samples, radius=cfg.search_radius_m, locale=cfg.locale,
         concurrency=cfg.find_concurrency, progress=prog.cb("find"))
-    # de-duplicate the seam with the previous batch
     if prev_last_id and panos and panos[0].pano.id == prev_last_id:
-        panos = panos[1:]
+        panos = panos[1:]                       # de-duplicate the seam
     if frame_budget is not None:
         panos = panos[:max(0, frame_budget)]
     if not panos:
-        return None
-
+        return [], prev_last_id
     fetch.download_equirects(panos, zoom=cfg.zoom, cache_dir=cfg.cache_dir,
                              concurrency=cfg.download_concurrency,
                              progress=prog.cb("download"))
     panos = [fp for fp in panos if fp.cache_path and os.path.exists(fp.cache_path)]
     if not panos:
-        return None
+        return [], prev_last_id
+    return panos, panos[-1].pano.id
 
-    headings, pitches = compute_view_sequence(panos, cfg)
-    frames_dir = os.path.splitext(seg_out)[0] + "_frames"
-    os.makedirs(frames_dir, exist_ok=True)
-    n = 0
+
+def _render_batch_cameras(cfg, panos, cameras, renderers, map_panel, map_composite,
+                          prog, seg_out_for):
+    """Render every rig camera from one batch's panoramas (equirect loaded once
+    per frame, reused across cameras). Returns {camera_name: (seg_path, n)}."""
+    import shutil
+    base_travel = compute_headings(panos, cfg)
+    poi_head, poi_pitch = compute_view_sequence(panos, cfg)
+
+    state = {}  # name -> [seg_path, frames_dir, n]
+    for cam in cameras:
+        seg = seg_out_for(cam)
+        d = os.path.splitext(seg)[0] + "_frames"
+        os.makedirs(d, exist_ok=True)
+        state[cam.name] = [seg, d, 0]
+
     for i, fp in enumerate(panos):
         equi = fetch.load_equirect(fp)
+        prog.emit("render", i + 1, len(panos))
         if equi is None:
             continue
-        frame = Image.fromarray(renderer.render(
-            equi, fp.pano.heading or 0.0, headings[i], extra_pitch_deg=pitches[i]))
-        if map_panel is not None:
-            panel = map_panel.render(fp.pano.lat, fp.pano.lon)
-            frame = map_composite(frame, panel, position=cfg.map_position,
-                                  align=cfg.map_align, margin=cfg.map_margin,
-                                  opacity=cfg.map_opacity)
-        frame.save(os.path.join(frames_dir, f"frame_{n:06d}.jpg"), quality=92)
-        n += 1
-        prog.emit("render", i + 1, len(panos))
-    if n == 0:
-        shutil.rmtree(frames_dir, ignore_errors=True)
-        return None
+        panel = None
+        for cam in cameras:
+            if cam.follow_pois and cfg.pois:
+                vh = poi_head[i] + cam.pan_deg
+                ep = poi_pitch[i] + cam.tilt_deg
+            else:
+                vh = base_travel[i] + cam.pan_deg
+                ep = cam.tilt_deg
+            frame = Image.fromarray(renderers[cam.name].render(
+                equi, fp.pano.heading or 0.0, vh, extra_pitch_deg=ep))
+            show_map = cfg.show_map if cam.show_map is None else cam.show_map
+            if show_map and map_panel is not None:
+                if panel is None:
+                    panel = map_panel.render(fp.pano.lat, fp.pano.lon)
+                frame = map_composite(frame, panel, position=cfg.map_position,
+                                      align=cfg.map_align, margin=cfg.map_margin,
+                                      opacity=cfg.map_opacity)
+            st = state[cam.name]
+            frame.save(os.path.join(st[1], f"frame_{st[2]:06d}.jpg"), quality=92)
+            st[2] += 1
 
     from .video import frames_to_video
-    prog.emit("encode", 1, 1)
-    frames_to_video(frames_dir, seg_out, fps=cfg.fps, crf=cfg.crf,
-                    interpolate_fps=cfg.interpolate_fps)
-    last_id = panos[-1].pano.id
-
-    if not cfg.keep_frames:
-        shutil.rmtree(frames_dir, ignore_errors=True)
-    if cfg.cleanup_cache:
-        for fp in panos:
-            try:
-                if fp.cache_path and os.path.exists(fp.cache_path):
-                    os.remove(fp.cache_path)
-            except OSError:
-                pass
-    return seg_out, last_id, n
+    out = {}
+    for cam in cameras:
+        seg, d, n = state[cam.name]
+        if n == 0:
+            shutil.rmtree(d, ignore_errors=True)
+            continue
+        frames_to_video(d, seg, fps=cfg.fps, crf=cfg.crf,
+                        interpolate_fps=cfg.interpolate_fps)
+        if not cfg.keep_frames:
+            shutil.rmtree(d, ignore_errors=True)
+        out[cam.name] = (seg, n)
+    return out
 
 
 def _poi_view(base_heading: float, lat: float, lon: float, cfg: Config):
@@ -352,65 +367,97 @@ def run(cfg: Config) -> str:
     clip_len = route.total_length_m(pts) / 1000.0
     _log(f"using {clip_len:.2f} km of route")
 
-    renderer = PerspectiveRenderer(cfg.width, cfg.height, cfg.fov_x,
-                                   pitch_deg=cfg.pitch_deg, device=cfg.device)
+    cameras = cfg.cameras or [rigmod.Camera()]
+    directions = {"forward": ["forward"], "backward": ["backward"],
+                  "both": ["forward", "backward"]}.get(cfg.direction, ["forward"])
+    renderers = {c.name: PerspectiveRenderer(cfg.width, cfg.height,
+                                             c.fov_x or cfg.fov_x,
+                                             pitch_deg=cfg.pitch_deg, device=cfg.device)
+                 for c in cameras}
 
-    # Optional OpenStreetMap overlay built once from the whole route.
+    # OpenStreetMap overlay (built once) if any camera uses it.
     map_panel = map_composite = None
-    if cfg.show_map:
+    if any((cfg.show_map if c.show_map is None else c.show_map) for c in cameras):
         from .mapview import MapPanel, MapStyle, composite as map_composite
         _log("building map overlay...")
         map_panel = MapPanel(pts, cfg.map_width, cfg.map_height, zoom=cfg.map_zoom,
                              style=MapStyle(), tile_url=cfg.map_tile_url,
                              cache_dir=cfg.tile_cache_dir)
 
-    batches = _split_pts(pts, cfg.batch_km)
-    prog = _Progress(cfg, len(batches))
-    _log(f"processing {len(batches)} batch(es) "
-         f"({'~%.0f km each' % cfg.batch_km if cfg.batch_km else 'single pass'}), "
-         f"device={cfg.device}, map={cfg.show_map}")
-    _emit(cfg, {"event": "info", "batches": len(batches)})
-
-    single = len(batches) == 1
     base = os.path.splitext(cfg.out_path)[0]
-    seg_dir = base + "_segments"
-    if not single:
-        os.makedirs(seg_dir, exist_ok=True)
+    simple = len(cameras) == 1 and len(directions) == 1
 
-    seg_files, prev_last, total_frames, skipped = [], None, 0, 0
-    for bi, bpts in enumerate(batches):
-        prog.set_batch(bi)
-        _emit(cfg, {"event": "batch", "index": bi + 1, "total": len(batches)})
-        seg_out = cfg.out_path if single else os.path.join(seg_dir, f"seg_{bi:04d}.mp4")
-        budget = None if not cfg.max_frames else max(0, cfg.max_frames - total_frames)
-        _log(f"--- batch {bi + 1}/{len(batches)} ({len(bpts)} pts) ---")
-        info = _render_segment(cfg, bpts, seg_out, renderer, map_panel,
-                               map_composite, prog, prev_last, budget)
-        if info is None:
-            skipped += 1
-            _log(f"batch {bi + 1}: no Street View coverage in this stretch — skipped")
-            continue
-        seg_path, prev_last, n = info
-        seg_files.append(seg_path)
-        total_frames += n
-        if cfg.max_frames and total_frames >= cfg.max_frames:
-            _log(f"reached max_frames={cfg.max_frames}; stopping")
-            break
+    def out_path_for(cam, direction):
+        if simple:
+            return cfg.out_path
+        suffix = "" if direction == "forward" else "_rev"
+        return f"{base}_{cam.safe_name()}{suffix}.mp4"
 
-    if not seg_files:
+    seg_root = base + "_segments"
+    os.makedirs(seg_root, exist_ok=True)
+
+    n_batches = len(_split_pts(pts, cfg.batch_km))
+    prog = _Progress(cfg, max(1, n_batches * len(directions)))
+    _log(f"rig: {len(cameras)} camera(s) × directions {directions}; "
+         f"{n_batches} batch(es)/dir, device={cfg.device}")
+
+    seg_lists, counts = {}, {}
+    gbi = 0
+    for direction in directions:
+        pts_dir = pts if direction == "forward" else list(reversed(pts))
+        batches = _split_pts(pts_dir, cfg.batch_km)
+        prev_last, produced = None, 0
+        for bi, bpts in enumerate(batches):
+            prog.set_batch(gbi); gbi += 1
+            _emit(cfg, {"event": "batch", "index": gbi,
+                        "total": n_batches * len(directions)})
+            budget = None if not cfg.max_frames else max(0, cfg.max_frames - produced)
+            _log(f"--- [{direction}] batch {bi + 1}/{len(batches)} ({len(bpts)} pts) ---")
+            panos, prev_last = _fetch_segment(cfg, bpts, prev_last, budget, prog)
+            if not panos:
+                _log(f"[{direction}] batch {bi + 1}: no coverage — skipped")
+                continue
+
+            def seg_out_for(cam, _bi=bi, _d=direction):
+                return os.path.join(seg_root, f"{cam.safe_name()}_{_d}_{_bi:04d}.mp4")
+
+            res = _render_batch_cameras(cfg, panos, cameras, renderers,
+                                        map_panel, map_composite, prog, seg_out_for)
+            for cam in cameras:
+                if cam.name in res:
+                    seg, n = res[cam.name]
+                    seg_lists.setdefault((cam.name, direction), []).append(seg)
+                    counts[(cam.name, direction)] = counts.get((cam.name, direction), 0) + n
+            produced = max((counts.get((c.name, direction), 0) for c in cameras), default=0)
+            if cfg.cleanup_cache:
+                for fp in panos:
+                    try:
+                        if fp.cache_path and os.path.exists(fp.cache_path):
+                            os.remove(fp.cache_path)
+                    except OSError:
+                        pass
+            if cfg.max_frames and produced >= cfg.max_frames:
+                break
+
+    if not seg_lists:
         raise RuntimeError("No Street View coverage found along this route.")
 
     from .video import concat_videos
-    if single:
-        out = seg_files[0]
-    else:
-        _log(f"concatenating {len(seg_files)} segment(s)...")
-        out = concat_videos(seg_files, cfg.out_path)
-        shutil.rmtree(seg_dir, ignore_errors=True)
+    outputs = []
+    for direction in directions:
+        for cam in cameras:
+            segs = seg_lists.get((cam.name, direction))
+            if not segs:
+                continue
+            outp = out_path_for(cam, direction)
+            concat_videos(segs, outp)
+            outputs.append(outp)
+    shutil.rmtree(seg_root, ignore_errors=True)
 
-    dur = total_frames / cfg.fps
-    _log(f"done: {out}  ({total_frames} frames, {dur:.1f}s @ {cfg.fps} fps, "
-         f"~{clip_len:.1f} km, {skipped} empty batch(es) skipped)")
-    _emit(cfg, {"event": "done", "out": out, "frames": total_frames, "fps": cfg.fps,
-                "duration_s": dur, "km": round(clip_len, 2), "skipped_batches": skipped})
-    return out
+    total_frames = sum(counts.values())
+    dur0 = counts.get((cameras[0].name, directions[0]), 0) / cfg.fps
+    _log(f"done: {len(outputs)} video(s) — {', '.join(outputs)}")
+    _emit(cfg, {"event": "done", "out": outputs[0], "outputs": outputs,
+                "frames": total_frames, "fps": cfg.fps, "duration_s": dur0,
+                "km": round(clip_len, 2)})
+    return outputs[0]
