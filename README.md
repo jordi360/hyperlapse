@@ -47,12 +47,13 @@ GPX track ─▶ resample by distance ─▶ snap to nearest panoramas ─▶ do
           ─▶ project each to a forward perspective frame ─▶ ffmpeg ─▶ video.mp4
 ```
 
-### 1. Parse the GPX route
+### 1. Parse the route (GPX **or KML**)
 
 A tiny stdlib XML reader ([`svvideo/gpx.py`](svvideo/gpx.py)) extracts the ordered
-list of `lat/lon` points. It prefers track points (`<trkpt>`), falling back to
-route points and waypoints. The bundled example routes are 200–340 km long with
-9k–15k track points each.
+list of `lat/lon` points. For GPX it prefers track points (`<trkpt>`), falling
+back to route points and waypoints; for KML it reads `LineString` / `gx:Track`
+geometry. `read_track()` dispatches by extension, so the CLI, the GUI drop, and
+the file dialog all accept `.gpx` and `.kml`.
 
 ### 2. Resample by distance — this is your "speed"
 
@@ -239,8 +240,8 @@ the same area reuse them.
 
 ## Desktop app (GUI)
 
-A PyQt6 desktop app wraps the same pipeline: **drag a GPX file in**, see the track
-on an interactive OpenStreetMap, tweak the settings, and watch a progress bar with
+A PyQt6 desktop app wraps the same pipeline: **drop a GPX or KML file onto the
+map**, see the track on satellite imagery, tweak the settings, and watch a progress bar with
 live **render speed (frames/s)** and **ETA**. One GPX, two output modes shown as
 tabs: **Hyperlapse** (Street View) and **Fly-over (3D)** (satellite + terrain).
 
@@ -353,6 +354,7 @@ app/             PyQt6 desktop GUI
   main.py        entry point (splash → main window)
   main_window.py drag-drop, options, progress, POI wiring
   poi_map.py     interactive MapLibre satellite map + POI click/drag (QWebChannel)
+  route_draw.py  draw a route on OSM, snap to roads (OSRM), export/feed GPX
   poi_panel.py   POI list + editor
   pano_viewer.py three.js equirectangular panorama viewer (pitch picker)
   rig_dialog.py  camera-rig editor + per-camera preview thumbnails
@@ -392,6 +394,18 @@ Deliberately left as a note: the current perspective approach already gives a go
 cinematic result for far less computation. Lighter‑weight approximations that
 need no 3D are already available: `--interpolate-fps` (optical‑flow tweening) or
 per‑pair crossfades.
+
+---
+
+## Draw a route (no GPX needed)
+
+The **Draw route** tab lets you build a route from scratch: click waypoints on
+the OpenStreetMap map and the path is **snapped to roads** (centered on streets)
+via [OSRM](https://project-osrm.org/) driving routing. **Undo** / **Clear** while
+you go, then **Export GPX…** to a file, or send it straight into the system with
+**→ Hyperlapse** / **→ Fly-over** (it's written to a GPX and loaded like any
+route). Routing uses the public OSRM demo by default (light use); set
+`SV_OSRM_URL` to self-host or use another server.
 
 ---
 

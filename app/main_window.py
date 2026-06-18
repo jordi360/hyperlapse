@@ -11,13 +11,52 @@ import sys
 import subprocess
 import tempfile
 
-from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QAction, QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox, QTabWidget,
-    QVBoxLayout, QWidget)
+    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
+    QStackedLayout, QTabWidget, QVBoxLayout, QWidget)
+
+_TRACK_EXTS = (".gpx", ".kml")
+
+
+class _DropOverlay(QWidget):
+    """Transparent overlay over the map that accepts a dropped GPX/KML file."""
+    fileDropped = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self._idle = "background: rgba(18,22,29,0.72);"
+        self._hot = "background: rgba(39,174,96,0.30);"
+        self.setStyleSheet(self._idle)
+        lay = QVBoxLayout(self)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label = QLabel("Drop a GPX or KML file here\nto load your route\n\n(or File ▸ Open)")
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label.setStyleSheet(
+            "color:#fff;font:600 17px sans-serif;background:transparent;"
+            "border:2px dashed rgba(255,255,255,0.6);border-radius:12px;padding:28px 40px;")
+        lay.addWidget(self.label)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls() and any(
+                u.toLocalFile().lower().endswith(_TRACK_EXTS) for u in e.mimeData().urls()):
+            self.setStyleSheet(self._hot)
+            e.acceptProposedAction()
+
+    def dragLeaveEvent(self, e):
+        self.setStyleSheet(self._idle)
+
+    def dropEvent(self, e):
+        self.setStyleSheet(self._idle)
+        for u in e.mimeData().urls():
+            p = u.toLocalFile()
+            if p.lower().endswith(_TRACK_EXTS):
+                self.fileDropped.emit(p)
+                break
 
 # svvideo.gpx / svvideo.poi are dependency-light, safe to import in the GUI env.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -67,19 +106,23 @@ class MainWindow(QMainWindow):
         root = QHBoxLayout(hyper)
         self._hyper_tab = hyper
 
-        # Left: map preview + drop hint
+        # Left: the map fills the area; a drop overlay sits on top until a route
+        # is loaded (the whole map is the drop target — no separate box).
         left = QVBoxLayout()
-        self.drop_hint = QLabel("⬇  Drag a .gpx file here  (or File ▸ Open)")
-        self.drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.drop_hint.setStyleSheet(
-            "padding:10px;border:2px dashed #88a;border-radius:8px;color:#88a;")
-        left.addWidget(self.drop_hint)
-
         self.map_view = PoiMapView()
-        self.map_view.setMinimumSize(320, 320)
         self.map_view.poiCreated.connect(self._on_poi_created)
         self.map_view.poiSelected.connect(self._on_poi_selected)
-        left.addWidget(self.map_view, 1)
+
+        mapwrap = QWidget()
+        mapwrap.setMinimumSize(320, 320)
+        stack = QStackedLayout(mapwrap)
+        stack.setStackingMode(QStackedLayout.StackingMode.StackAll)
+        stack.addWidget(self.map_view)
+        self.drop_overlay = _DropOverlay()
+        self.drop_overlay.fileDropped.connect(self._load_gpx)
+        stack.addWidget(self.drop_overlay)
+        stack.setCurrentWidget(self.drop_overlay)
+        left.addWidget(mapwrap, 1)
 
         self.info = QLabel("No route loaded.")
         self.info.setStyleSheet("color:#555;")
@@ -108,13 +151,21 @@ class MainWindow(QMainWindow):
         right.addWidget(self._progress_panel())
         root.addLayout(right, 2)
 
-        # Tabs: Hyperlapse (above) + 3D fly-over. Both share the loaded GPX.
+        # Tabs: Draw route, Hyperlapse, 3D fly-over — all share the loaded route.
         from .flyover import FlyoverWidget
+        from .route_draw import RouteDrawWidget
         self.flyover = FlyoverWidget()
+        self.route_draw = RouteDrawWidget()
+        self.route_draw.useRoute.connect(self._use_drawn_route)
         self.tabs = QTabWidget()
         self.tabs.addTab(hyper, "Hyperlapse")
         self.tabs.addTab(self.flyover, "Fly-over (3D)")
+        self.tabs.addTab(self.route_draw, "Draw route")
         self.setCentralWidget(self.tabs)
+
+    def _use_drawn_route(self, track, target):
+        self.set_track_coords(track, "drawn_route")
+        self.tabs.setCurrentIndex(1 if target == "flyover" else 0)
 
     def _options_panel(self) -> QWidget:
         box = QGroupBox("Settings")
@@ -267,38 +318,49 @@ class MainWindow(QMainWindow):
             self.out_edit.setText(path)
 
     def _open_dialog(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Open GPX", "", "GPX files (*.gpx)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open route", "", "Routes (*.gpx *.kml);;GPX (*.gpx);;KML (*.kml)")
         if path:
             self._load_gpx(path)
 
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls() and any(u.toLocalFile().lower().endswith(".gpx")
+        if e.mimeData().hasUrls() and any(u.toLocalFile().lower().endswith(_TRACK_EXTS)
                                           for u in e.mimeData().urls()):
             e.acceptProposedAction()
 
     def dropEvent(self, e):
         for u in e.mimeData().urls():
             p = u.toLocalFile()
-            if p.lower().endswith(".gpx"):
+            if p.lower().endswith(_TRACK_EXTS):
                 self._load_gpx(p)
                 break
 
     def _load_gpx(self, path):
         try:
-            track = gpxmod.to_latlon(gpxmod.read_gpx(path))
+            track = gpxmod.to_latlon(gpxmod.read_track(path))
         except Exception as ex:
-            QMessageBox.critical(self, "GPX error", f"Could not read GPX:\n{ex}")
+            QMessageBox.critical(self, "Route error", f"Could not read route:\n{ex}")
             return
+        self._apply_track(track, path, os.path.splitext(os.path.basename(path))[0])
+
+    def set_track_coords(self, track, label="drawn_route"):
+        """Adopt an in-memory route (e.g. from the Draw tab): write it to a GPX
+        the renderer can read, and load it like a dropped file."""
+        path = os.path.join(config.REPO_ROOT, "work", "drawn_route.gpx")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        gpxmod.write_gpx(track, path, name=label)
+        self._apply_track(track, path, label)
+
+    def _apply_track(self, track, path, label):
         self.gpx_path = path
         self.track = track
         km = _haversine_km(track)
-        self.info.setText(f"{os.path.basename(path)} — {len(track):,} points, {km:,.1f} km")
-        self.drop_hint.setText(f"✓ {os.path.basename(path)} loaded")
-        base = os.path.splitext(os.path.basename(path))[0]
+        self.info.setText(f"{label} — {len(track):,} points, {km:,.1f} km")
+        self.drop_overlay.hide()
         home = os.path.expanduser("~")
-        self.out_edit.setText(os.path.join(home, f"{base}_hyperlapse.mp4"))
+        self.out_edit.setText(os.path.join(home, f"{label}_hyperlapse.mp4"))
         self.map_view.set_route(track)
-        self.flyover.set_track(track, os.path.join(home, f"{base}_flyover.mp4"))
+        self.flyover.set_track(track, os.path.join(home, f"{label}_flyover.mp4"))
         self.run_btn.setEnabled(True)
 
     # -- POIs --------------------------------------------------------------

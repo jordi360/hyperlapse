@@ -38,3 +38,9 @@ def ais_python() -> str:
 
 def make_video_script() -> str:
     return os.path.join(REPO_ROOT, "make_video.py")
+
+
+# OSRM routing server for the "Draw route" tab (road snapping). The public demo
+# is for light use; override with SV_OSRM_URL or self-host for heavy use.
+def osrm_url() -> str:
+    return os.environ.get("SV_OSRM_URL", "https://router.project-osrm.org")

@@ -25,7 +25,7 @@ from svvideo import rig as rigmod
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("gpx", help="path to the GPX file")
+    p.add_argument("gpx", help="path to the route file (GPX or KML)")
     p.add_argument("-o", "--out", default="out.mp4", help="output video path")
 
     g = p.add_argument_group("route / speed")
